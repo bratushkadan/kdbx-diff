@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Compare current KeePass entries and groups using KeePassXC."""
+import argparse
+from dataclasses import dataclass
+import getpass
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import warnings
+import xml.etree.ElementTree as ET
+
+
+@dataclass
+class Item:
+    path: tuple
+    fields: dict
+
+
+def read_database(cli, path, key_file, no_password, side):
+    command = [cli, "export", "--quiet", "--format", "xml"]
+    if key_file:
+        command.extend(["--key-file", str(key_file.resolve())])
+    if no_password:
+        command.append("--no-password")
+        password = b""
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            password = (getpass.getpass(f"{side} database password: ") + "\n").encode()
+    command.append(str(path.resolve()))
+    result = subprocess.run(command, input=password, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    if result.returncode:
+        raise ValueError(f"Could not open the {side.lower()} database. Check the "
+                         "file path, password and key file.")
+    root = ET.fromstring(result.stdout).find("./Root/Group")
+    if root is None:
+        raise ValueError(f"The {side.lower()} database export has no root group.")
+
+    items = {}
+
+    def store(kind, node, path, fields):
+        identifier = node.findtext("UUID")
+        key = (kind, identifier)
+        if not identifier or key in items:
+            raise ValueError(f"The {side.lower()} database has a missing or duplicate {kind} UUID.")
+        items[key] = Item(path, fields)
+
+    def visit(group, ancestors, parent_id):
+        name = group.findtext("Name", "")
+        path = (*ancestors, name)
+        group_id = group.findtext("UUID")
+        store("group", group, path, {
+            ("group", "Name"): name,
+            ("group", "Notes"): group.findtext("Notes", ""),
+            ("group", "Parent group"): parent_id,
+        })
+        for entry in group.findall("Entry"):
+            fields = {("field", field.findtext("Key", "")): field.findtext("Value", "")
+                      for field in entry.findall("String")}
+            fields["entry", "Parent group"] = group_id
+            fields["entry", "Tags"] = entry.findtext("Tags", "")
+            fields["entry", "Expiry"] = (
+                entry.findtext("Times/ExpiryTime")
+                if entry.findtext("Times/Expires", "").lower() == "true"
+                else None
+            )
+            title = fields.get(("field", "Title")) or "(untitled)"
+            store("entry", entry, (*path, title), fields)
+        for child in group.findall("Group"):
+            visit(child, path, group_id)
+
+    visit(root, (), None)
+    return items
+
+
+def display_path(path):
+    return " / ".join(json.dumps(part) for part in path)
+
+
+def show_changes(left, right):
+    found = False
+    keys = left.keys() | right.keys()
+    for key in sorted(keys, key=lambda key: ((right.get(key) or left[key]).path, key)):
+        before, after = left.get(key), right.get(key)
+        kind, identifier = key
+        label = f"{kind} [{json.dumps(identifier)}]"
+        if before is None:
+            print(f"+ {label} {display_path(after.path)}")
+        elif after is None:
+            print(f"- {label} {display_path(before.path)}")
+        else:
+            changed = sorted(field for field in before.fields.keys() | after.fields.keys()
+                             if before.fields.get(field) != after.fields.get(field))
+            if not changed:
+                continue
+            location = display_path(after.path)
+            if before.path != after.path:
+                location = f"{display_path(before.path)} -> {location}"
+            print(f"~ {label} {location}")
+            for field in changed:
+                category, name = field
+                action = "changed"
+                if field not in before.fields:
+                    action = "added"
+                elif field not in after.fields:
+                    action = "removed"
+                print(f"    {category} {json.dumps(name)} {action}")
+        found = True
+    if not found:
+        print("No differences in compared fields.")
+    return int(found)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for side in ("left", "right"):
+        parser.add_argument(side, type=Path, help=f"{side} .kdbx file")
+        parser.add_argument(f"--{side}-key-file", type=Path, metavar="PATH",
+                            help=f"key file for the {side} database")
+        parser.add_argument(f"--{side}-no-password", action="store_true",
+                            help=f"unlock the {side} database without a password")
+    args = parser.parse_args()
+    cli = shutil.which("keepassxc-cli")
+    if cli is None:
+        parser.error("keepassxc-cli is required on PATH.")
+    try:
+        for filename in (args.left, args.right, args.left_key_file, args.right_key_file):
+            if filename is not None and not filename.is_file():
+                raise ValueError(f"File not found or not a regular file: {str(filename)!r}")
+        left = read_database(cli, args.left, args.left_key_file, args.left_no_password, "Left")
+        right = read_database(cli, args.right, args.right_key_file, args.right_no_password, "Right")
+        return show_changes(left, right)
+    except (EOFError, getpass.GetPassWarning):
+        parser.exit(2, "A terminal with hidden password input is required.\n")
+    except KeyboardInterrupt:
+        parser.exit(2, "\nComparison canceled.\n")
+    except (ET.ParseError, RecursionError):
+        parser.exit(2, "Could not read the KeePassXC XML export.\n")
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"{error}\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
